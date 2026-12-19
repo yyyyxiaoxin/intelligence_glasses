@@ -1,0 +1,174 @@
+#include <stdio.h>
+#include <string.h>
+#include <stdbool.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "bsp.h"
+#include "glass_io.h"
+#include "OLED.h"
+#include "MPU6050.h"
+#include "ICS43434.h"
+#include "wifi_sta_asr_api.h"
+#include "speech_sr.h"
+#include "esp_log.h"
+#include "esp_system.h"
+
+static const char *TAG = "GLASSES";
+static bool recording, stopping, stop_requested, imu_page;
+static char transcript[1024], previous[1024];
+static bool imu_ok;
+static mpu6050_data_t latest;
+
+static SemaphoreHandle_t ui_mutex;
+static QueueHandle_t command_queue;
+
+/* Called with a full snapshot including provisional corrections.
+   Never close WebSocket from its own event callback. */
+static void asr_text(const char *s)
+{
+    ESP_LOGI(TAG, "recognized text: %s", s);
+    xSemaphoreTake(ui_mutex, portMAX_DELAY);
+    snprintf(transcript, sizeof(transcript), "%s", s);
+    if (recording && strstr(s, "\xE5\x81\x9C\xE6\xAD\xA2\xE5\xBD\x95\xE9\x9F\xB3"))
+        stop_requested = true;
+    xSemaphoreGive(ui_mutex);
+}
+
+static void voice_command(voice_command_t command, const char *text)
+{
+    ESP_LOGI(TAG, "voice command: %s", text ? text : "<none>");
+    if (xQueueSend(command_queue, &command, 0) != pdTRUE)
+        ESP_LOGW(TAG, "control queue full; command dropped");
+}
+
+void glass_key_action(int action)
+{
+    xSemaphoreTake(ui_mutex, portMAX_DELAY);
+    bool rec = recording, imu = imu_page;
+    xSemaphoreGive(ui_mutex);
+    if (action == 3) return;
+    if (action == 0 && !rec && imu) voice_command(VOICE_CMD_HOME, "key home");
+    voice_command(action == 0 ? (rec ? VOICE_CMD_STOP_RECORDING : VOICE_CMD_START_RECORDING)
+                  : action == 1 && !imu ? VOICE_CMD_IMU_PAGE : VOICE_CMD_HOME, "IO7");
+}
+
+void glass_snapshot(cJSON *out)
+{
+    char last[801];
+    xSemaphoreTake(ui_mutex, portMAX_DELAY);
+    bool imu=imu_page, rec=recording, ok=imu_ok;
+    mpu6050_data_t d=latest;
+    const char *s=transcript[0] ? transcript : previous;
+    size_t n=strlen(s);
+    if (n>800) {
+        s+=n-800;
+        while (((unsigned char)*s & 0xc0)==0x80) ++s;
+    }
+    strcpy(last,s);
+    xSemaphoreGive(ui_mutex);
+    cJSON_AddBoolToObject(out,"imuPage",imu);
+    cJSON_AddBoolToObject(out,"recording",rec);
+    cJSON_AddStringToObject(out,"text",last);
+    if (ok) {
+        double values[]={d.ax*9.80665,d.ay*9.80665,d.az*9.80665,d.gx,d.gy,d.gz};
+        cJSON_AddItemToObject(out,"imu",cJSON_CreateDoubleArray(values,6));
+    }
+}
+
+static void control_task(void *arg)
+{
+    (void)arg;
+    while (true) {
+        voice_command_t command;
+        bool have_command = xQueueReceive(command_queue, &command, pdMS_TO_TICKS(50)) == pdTRUE;
+        xSemaphoreTake(ui_mutex, portMAX_DELAY);
+        bool start = have_command && command == VOICE_CMD_START_RECORDING &&
+                     !recording && !imu_page && wifi_sta_connected();
+        bool stop = recording && (stop_requested ||
+                    (have_command && command == VOICE_CMD_STOP_RECORDING));
+        if (have_command && command == VOICE_CMD_IMU_PAGE) imu_page = true;
+        if (have_command && command == VOICE_CMD_HOME) imu_page = false;
+        if (have_command) ESP_LOGI(TAG, "page=%s wifi=%s recording=%d",
+                                    imu_page ? "IMU" : "HOME", wifi_sta_connected() ? "online" : "offline", recording);
+        if (start) { if (transcript[0]) strcpy(previous, transcript); transcript[0] = 0; stop_requested = false; }
+        if (stop) { recording = false; stopping = true; stop_requested = false; }
+        xSemaphoreGive(ui_mutex);
+        if (start) {
+            esp_err_t err = asr_start(asr_text);
+            xSemaphoreTake(ui_mutex, portMAX_DELAY);
+            recording = err == ESP_OK;
+            xSemaphoreGive(ui_mutex);
+            if (err == ESP_OK) speech_sr_set_cloud_recording(true);
+            else ESP_LOGE(TAG, "ASR start failed: %s", esp_err_to_name(err));
+        }
+        if (stop) {
+            ESP_LOGI(TAG, "stop requested; ending cloud recording");
+            speech_sr_set_cloud_recording(false);
+            esp_err_t err = asr_stop();
+            xSemaphoreTake(ui_mutex, portMAX_DELAY);
+            stopping = false;
+            xSemaphoreGive(ui_mutex);
+            ESP_LOGI(TAG, "ASR stop completed: %s", esp_err_to_name(err));
+        }
+    }
+}
+
+static void ui(void)
+{
+    static char text[sizeof(transcript)];
+    mpu6050_data_t d={0};
+    bool valid=mpu6050_read(&d)==ESP_OK;
+    xSemaphoreTake(ui_mutex, portMAX_DELAY);
+    latest=d;
+    imu_ok=valid;
+    bool imu = imu_page, rec = recording, closing = stopping;
+    memcpy(text, transcript, sizeof(text));
+    xSemaphoreGive(ui_mutex);
+    oled_clear();
+    if (imu) {
+
+        oled_text(0, 0, "IMU DATA");
+        if (valid) {
+            char b[24];
+            snprintf(b, sizeof(b), "AX %.2f AY %.2f", d.ax, d.ay); oled_text(2, 0, b);
+            snprintf(b, sizeof(b), "AZ %.2f GX %.1f", d.az, d.gx); oled_text(3, 0, b);
+            snprintf(b, sizeof(b), "GY %.1f GZ %.1f", d.gy, d.gz); oled_text(4, 0, b);
+        } else oled_text(2, 0, "IMU UNAVAILABLE");
+    } else {
+        const char *status = closing ? "STOPPING..." : rec ?
+            "\xE5\xBC\x80\xE5\xA7\x8B\xE9\x87\x87\xE9\x9B\x86\xE9\x9F\xB3\xE9\xA2\x91..." :
+            wifi_sta_connected() ?
+            "\xE5\xB7\xB2\xE8\xBF\x9E\xE6\x8E\xA5\xEF\xBC\x8C\xE7\xAD\x89\xE5\xBE\x85\xE9\x87\x87\xE9\x9B\x86" :
+            "\xE6\xAD\xA3\xE5\x9C\xA8\xE8\xBF\x9E\xE6\x8E\xA5WiFi...";
+        oled_utf8_text(0, 0, rec ? "Recording..." : (!closing && wifi_sta_connected()) ? "Wi-Fi OK" : status);
+        /* Page 2 is the second 16-pixel text row. */
+        oled_utf8_block(2, text);
+    }
+    int pct=glass_percent();
+    char bat[8]="--%";
+    if (pct>=0 && pct<=100) snprintf(bat,sizeof bat,"%d%%",pct);
+    oled_text(0,17,bat);
+    oled_flush();
+}
+
+void app_main(void)
+{
+    ESP_LOGI(TAG, "boot: reset reason %d", (int)esp_reset_reason());
+    ui_mutex = xSemaphoreCreateMutex();
+    command_queue = xQueueCreate(8, sizeof(voice_command_t));
+    ESP_ERROR_CHECK(ui_mutex && command_queue ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(bsp_init());
+    esp_err_t oled_err = oled_init();
+    if (oled_err != ESP_OK)
+        ESP_LOGW(TAG, "OLED unavailable; continuing without display: %s", esp_err_to_name(oled_err));
+    // First UI sample initializes the MPU; subsequent samples handle recovery.
+    ESP_ERROR_CHECK(ics43434_init());
+    ESP_ERROR_CHECK(wifi_sta_start());
+    ESP_ERROR_CHECK(xTaskCreate(control_task, "voice_control", 8192, NULL, 5, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    glass_io_init();
+    ESP_ERROR_CHECK(speech_sr_start(voice_command));
+    ESP_LOGI(TAG, "ready; say the wake word, then a command");
+    while (true) { ui(); vTaskDelay(pdMS_TO_TICKS(100)); }
+}
