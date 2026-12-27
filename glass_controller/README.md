@@ -1,3 +1,5 @@
+采集版。眼镜接入 EspCollector 的眼镜串口（当前 COM25，115200），每 20 ms 输出一条 [GLASS] 记录，含设备毫秒、帧序号、加速度和角速度六轴原始计数。
+
 # glass_controller 1
 
 ESP32-S3（8 MB Flash、8 MB OPI PSRAM），ESP-IDF 5.5.5。此目录为独立的眼镜工程，可不接显示屏使用。

@@ -1,3 +1,5 @@
+本分支使用 [glass_controller](glass_controller/) 独立工程。采集版。眼镜接入 EspCollector 的眼镜串口（当前 COM25，115200），每 20 ms 输出一条 [GLASS] 记录，含设备毫秒、帧序号、加速度和角速度六轴原始计数。
+
 # 智能眼镜固件 v2.1
 
 当前实测的 [glass_controller 1 眼镜控制器](glass_controller/README.md) 位于独立子目录，支持一次唤醒、四个命令词、蓝牙配网及手机状态查看。请进入该目录构建。以下为根目录 v2.1 工程说明。

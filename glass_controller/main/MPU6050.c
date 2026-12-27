@@ -10,7 +10,6 @@ static mpu6050_handle_t devices[2], *active;
 static unsigned failures, read_errors;
 static int64_t retry_at, log_at;
 
-// Called only by the UI task. Reuse both device handles across retries.
 esp_err_t mpu6050_init(void)
 {
     if (active) return ESP_OK;
@@ -56,13 +55,12 @@ esp_err_t mpu6050_init(void)
     return results[0] == ESP_ERR_NOT_FOUND ? results[1] : results[0];
 }
 
-esp_err_t mpu6050_read(mpu6050_data_t *d)
+esp_err_t mpu6050_read(mpu6050_data_t *d, mpu6050_raw_data_t *raw)
 {
     if (!d) return ESP_ERR_INVALID_ARG;
     esp_err_t err = mpu6050_init();
     if (err != ESP_OK) return err;
-    mpu6050_sample_t sample;
-    err = mpu6050_read_sample(active, &sample);
+    err = mpu6050_read_raw(active, raw);
     if (err!=ESP_OK) {
         if (++read_errors>=3) {
             ESP_LOGW(TAG,"3 read failures: %s; probing again",esp_err_to_name(err));
@@ -74,8 +72,8 @@ esp_err_t mpu6050_read(mpu6050_data_t *d)
     }
     read_errors=0;
     *d = (mpu6050_data_t){
-        .ax = sample.accel_x_g, .ay = sample.accel_y_g, .az = sample.accel_z_g,
-        .gx = sample.gyro_x_dps, .gy = sample.gyro_y_dps, .gz = sample.gyro_z_dps,
+        .ax = raw->ax / 4096.f, .ay = raw->ay / 4096.f, .az = raw->az / 4096.f,
+        .gx = raw->gx / 16.4f, .gy = raw->gy / 16.4f, .gz = raw->gz / 16.4f,
     };
     if (esp_timer_get_time()>=log_at) {
         ESP_LOGI(TAG,"accel(g) %.3f %.3f %.3f gyro(dps) %.2f %.2f %.2f",

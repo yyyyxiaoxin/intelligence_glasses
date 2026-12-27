@@ -14,6 +14,7 @@
 #include "speech_sr.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 
 static const char *TAG = "GLASSES";
 static bool recording, stopping, stop_requested, imu_page;
@@ -115,14 +116,38 @@ static void control_task(void *arg)
     }
 }
 
+static void imu_task(void *arg)
+{
+    (void)arg;
+    TickType_t wake = xTaskGetTickCount();
+    const TickType_t period = pdMS_TO_TICKS(20);
+    unsigned long sequence = 0;
+    for (;;) {
+        mpu6050_data_t sample = {0};
+        mpu6050_raw_data_t raw;
+        bool valid = mpu6050_read(&sample, &raw) == ESP_OK;
+        long long stamp = esp_timer_get_time() / 1000;
+        xSemaphoreTake(ui_mutex, portMAX_DELAY);
+        latest = sample;
+        imu_ok = valid;
+        xSemaphoreGive(ui_mutex);
+        if (valid) {
+            printf("[GLASS]%lld,%lu,%d,%d,%d,%d,%d,%d\n", stamp, sequence,
+                   raw.ax, raw.ay, raw.az, raw.gx, raw.gy, raw.gz);
+            fflush(stdout);
+        }
+        ++sequence;
+        if (xTaskGetTickCount() - wake >= period) wake = xTaskGetTickCount();
+        vTaskDelayUntil(&wake, period);
+    }
+}
+
 static void ui(void)
 {
     static char text[sizeof(transcript)];
-    mpu6050_data_t d={0};
-    bool valid=mpu6050_read(&d)==ESP_OK;
     xSemaphoreTake(ui_mutex, portMAX_DELAY);
-    latest=d;
-    imu_ok=valid;
+    mpu6050_data_t d = latest;
+    bool valid = imu_ok;
     bool imu = imu_page, rec = recording, closing = stopping;
     memcpy(text, transcript, sizeof(text));
     xSemaphoreGive(ui_mutex);
@@ -163,7 +188,7 @@ void app_main(void)
     esp_err_t oled_err = oled_init();
     if (oled_err != ESP_OK)
         ESP_LOGW(TAG, "OLED unavailable; continuing without display: %s", esp_err_to_name(oled_err));
-    // First UI sample initializes the MPU; subsequent samples handle recovery.
+    ESP_ERROR_CHECK(xTaskCreate(imu_task, "imu50", 4096, NULL, 6, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(ics43434_init());
     ESP_ERROR_CHECK(wifi_sta_start());
     ESP_ERROR_CHECK(xTaskCreate(control_task, "voice_control", 8192, NULL, 5, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
