@@ -29,6 +29,24 @@ typedef struct __attribute__((packed)) {
     int16_t axes[6];
 } head_frame_t;
 
+#include "voice_wire.h"
+#ifdef DEMO_RADIO_KEY
+static QueueHandle_t remote_commands;
+static void receive_control(const esp_now_recv_info_t *info,const uint8_t *data,int len)
+{
+    if(len!=sizeof(voice_packet_t) || memcmp(info->src_addr,left_mac,6))return;
+    voice_packet_t req;
+    memcpy(&req,data,sizeof(req));
+    if(req.magic==VOICE_MAGIC && remote_commands)xQueueSend(remote_commands,&req,0);
+}
+static void respond(uint32_t id,unsigned op,const char *text)
+{
+    voice_packet_t r={.magic=VOICE_MAGIC,.id=id,.op=op};
+    if(text && strlen(text)<sizeof(r.text))strcpy(r.text,text);
+    else if(text)r.op=V_FAILED;
+    esp_now_send(left_mac,(uint8_t*)&r,sizeof(r));
+}
+#endif
 static void send_head(const mpu6050_raw_data_t *raw, int64_t stamp)
 {
     static bool ready;
@@ -38,6 +56,12 @@ static void send_head(const mpu6050_raw_data_t *raw, int64_t stamp)
         esp_now_peer_info_t peer = {.ifidx=WIFI_IF_STA};
         memcpy(peer.peer_addr, left_mac, sizeof(left_mac));
         if (esp_now_init() != ESP_OK) return;
+#ifdef DEMO_RADIO_KEY
+        static const uint8_t key[16]=DEMO_RADIO_KEY;
+        memcpy(peer.lmk,key,16);
+        peer.encrypt=true;
+        esp_now_register_recv_cb(receive_control);
+#endif
         if (esp_now_add_peer(&peer) != ESP_OK) {
             esp_now_deinit();
             return;
@@ -115,10 +139,34 @@ void glass_snapshot(cJSON *out)
 static void control_task(void *arg)
 {
     (void)arg;
+#ifdef DEMO_RADIO_KEY
+    uint32_t active=0,finished=0;
+    int64_t end_at=0;
+    char last_result[232]={0};
+#endif
     while (true) {
         voice_command_t command;
         bool have_command = xQueueReceive(command_queue, &command, pdMS_TO_TICKS(50)) == pdTRUE;
         xSemaphoreTake(ui_mutex, portMAX_DELAY);
+#ifdef DEMO_RADIO_KEY
+        voice_packet_t req;
+        if(!have_command && xQueueReceive(remote_commands,&req,0)==pdTRUE){
+            if(req.op==V_PING)respond(req.id,V_PONG,NULL);
+            if(req.op==V_START && req.id && req.id!=finished){
+                if(!recording && wifi_sta_connected()){
+                    active=req.id;
+                    end_at=esp_timer_get_time()+45000000;
+                    imu_page=false;
+                    have_command=true;
+                    command=VOICE_CMD_START_RECORDING;
+                }else respond(req.id,active==req.id?V_RECORDING:V_FAILED,NULL);
+            }
+            if(req.op==V_STOP && req.id==finished && finished)
+                respond(finished,last_result[0]?V_DONE:V_FAILED,last_result);
+            if(req.op==V_STOP && active && req.id==active)stop_requested=true;
+        }
+        if(active && esp_timer_get_time()>=end_at)stop_requested=true;
+#endif
         bool start = have_command && command == VOICE_CMD_START_RECORDING &&
                      !recording && !imu_page && wifi_sta_connected();
         bool stop = recording && (stop_requested ||
@@ -134,6 +182,12 @@ static void control_task(void *arg)
             esp_err_t err = asr_start(asr_text);
             xSemaphoreTake(ui_mutex, portMAX_DELAY);
             recording = err == ESP_OK;
+#ifdef DEMO_RADIO_KEY
+            if(active){
+                respond(active,recording?V_RECORDING:V_FAILED,NULL);
+                if(!recording){finished=active;active=0;last_result[0]=0;}
+            }
+#endif
             xSemaphoreGive(ui_mutex);
             if (err == ESP_OK) speech_sr_set_cloud_recording(true);
             else ESP_LOGE(TAG, "ASR start failed: %s", esp_err_to_name(err));
@@ -143,6 +197,15 @@ static void control_task(void *arg)
             speech_sr_set_cloud_recording(false);
             esp_err_t err = asr_stop();
             xSemaphoreTake(ui_mutex, portMAX_DELAY);
+#ifdef DEMO_RADIO_KEY
+            if(active){
+                finished=active;
+                active=0;
+                last_result[0]=0;
+                if(err==ESP_OK && strlen(transcript)<sizeof(last_result))strcpy(last_result,transcript);
+                respond(finished,last_result[0]?V_DONE:V_FAILED,last_result);
+            }
+#endif
             stopping = false;
             xSemaphoreGive(ui_mutex);
             ESP_LOGI(TAG, "ASR stop completed: %s", esp_err_to_name(err));
@@ -218,6 +281,10 @@ void app_main(void)
 {
     ESP_LOGI(TAG, "boot: reset reason %d", (int)esp_reset_reason());
     ui_mutex = xSemaphoreCreateMutex();
+#ifdef DEMO_RADIO_KEY
+    remote_commands=xQueueCreate(5,sizeof(voice_packet_t));
+    ESP_ERROR_CHECK(remote_commands ? ESP_OK : ESP_ERR_NO_MEM);
+#endif
     command_queue = xQueueCreate(8, sizeof(voice_command_t));
     ESP_ERROR_CHECK(ui_mutex && command_queue ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(bsp_init());
