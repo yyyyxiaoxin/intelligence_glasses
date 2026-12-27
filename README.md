@@ -1,3 +1,5 @@
+本分支使用 [glass_controller](glass_controller/) 独立工程。演示版。将左手 Wi-Fi STA 地址按六个十六进制字节填入 main/project_secrets.h 的 DEMO_LEFT_MAC。零地址关闭转发。连接与手套相同的热点后，以 50 Hz 通过 ESP-NOW 向左手发送六轴原始计数。使用 GHD1 接口及新增 20 词模型时可参与推理。
+
 # 智能眼镜固件 v2.1
 
 当前实测的 [glass_controller 1 眼镜控制器](glass_controller/README.md) 位于独立子目录，支持一次唤醒、四个命令词、蓝牙配网及手机状态查看。请进入该目录构建。以下为根目录 v2.1 工程说明。

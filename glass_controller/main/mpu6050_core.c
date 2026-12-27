@@ -24,8 +24,8 @@
 
 #define MPU6050_TIMEOUT_MS         100
 
-/* 传感器输出 100 Hz；加速度±8 g、陀螺仪±2000 dps。更改量程后须同步更新模型预处理。 */
-#define MPU6050_SAMPLE_DIV_100HZ   9
+/* 传感器输出 50 Hz；加速度±8 g、陀螺仪±2000 dps。更改量程后须同步更新模型预处理。 */
+#define MPU6050_SAMPLE_DIV_50HZ    19
 #define MPU6050_DLPF_21HZ          4
 #define MPU6050_ACCEL_FS_8G        0x10
 #define MPU6050_GYRO_FS_2000DPS    0x18
@@ -96,7 +96,7 @@ esp_err_t mpu6050_configure(mpu6050_handle_t *handle,
                                        MPU6050_ACCEL_FS_8G),
                         TAG, "配置加速度量程失败");
     ESP_RETURN_ON_ERROR(write_register(handle, MPU6050_REG_SMPLRT_DIV,
-                                       MPU6050_SAMPLE_DIV_100HZ),
+                                       MPU6050_SAMPLE_DIV_50HZ),
                         TAG, "配置采样率失败");
     ESP_RETURN_ON_ERROR(write_register(handle, MPU6050_REG_CONFIG,
                                        MPU6050_DLPF_21HZ),

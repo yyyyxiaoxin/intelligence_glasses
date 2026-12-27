@@ -14,6 +14,41 @@
 #include "speech_sr.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_timer.h"
+#include "esp_now.h"
+#include "esp_wifi.h"
+
+#include "project_secrets.h"
+#ifndef DEMO_LEFT_MAC
+#define DEMO_LEFT_MAC {0}
+#endif
+static const uint8_t left_mac[6] = DEMO_LEFT_MAC;
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    int64_t sample_us;
+    int16_t axes[6];
+} head_frame_t;
+
+static void send_head(const mpu6050_raw_data_t *raw, int64_t stamp)
+{
+    static bool ready;
+    static const uint8_t unset[6] = {0};
+    if (!wifi_sta_connected() || memcmp(left_mac, unset, 6) == 0) return;
+    if (!ready) {
+        esp_now_peer_info_t peer = {.ifidx=WIFI_IF_STA};
+        memcpy(peer.peer_addr, left_mac, sizeof(left_mac));
+        if (esp_now_init() != ESP_OK) return;
+        if (esp_now_add_peer(&peer) != ESP_OK) {
+            esp_now_deinit();
+            return;
+        }
+        ready = true;
+        ESP_LOGI("HEAD", "ESP-NOW ready");
+    }
+    head_frame_t frame = {0x31444847, stamp,
+        {raw->ax,raw->ay,raw->az,raw->gx,raw->gy,raw->gz}};
+    esp_now_send(left_mac, (const uint8_t *)&frame, sizeof(frame));
+}
 
 static const char *TAG = "GLASSES";
 static bool recording, stopping, stop_requested, imu_page;
@@ -115,14 +150,40 @@ static void control_task(void *arg)
     }
 }
 
+static void imu_task(void *arg)
+{
+    (void)arg;
+    TickType_t wake = xTaskGetTickCount();
+    const TickType_t period = pdMS_TO_TICKS(20);
+    unsigned long sequence = 0;
+    for (;;) {
+        mpu6050_data_t sample = {0};
+        mpu6050_raw_data_t raw;
+        bool valid = mpu6050_read(&sample, &raw) == ESP_OK;
+        int64_t sample_us = esp_timer_get_time();
+        if (valid) send_head(&raw, sample_us);
+        long long stamp = sample_us / 1000;
+        xSemaphoreTake(ui_mutex, portMAX_DELAY);
+        latest = sample;
+        imu_ok = valid;
+        xSemaphoreGive(ui_mutex);
+        if (valid) {
+            printf("[GLASS]%lld,%lu,%d,%d,%d,%d,%d,%d\n", stamp, sequence,
+                   raw.ax, raw.ay, raw.az, raw.gx, raw.gy, raw.gz);
+            fflush(stdout);
+        }
+        ++sequence;
+        if (xTaskGetTickCount() - wake >= period) wake = xTaskGetTickCount();
+        vTaskDelayUntil(&wake, period);
+    }
+}
+
 static void ui(void)
 {
     static char text[sizeof(transcript)];
-    mpu6050_data_t d={0};
-    bool valid=mpu6050_read(&d)==ESP_OK;
     xSemaphoreTake(ui_mutex, portMAX_DELAY);
-    latest=d;
-    imu_ok=valid;
+    mpu6050_data_t d = latest;
+    bool valid = imu_ok;
     bool imu = imu_page, rec = recording, closing = stopping;
     memcpy(text, transcript, sizeof(text));
     xSemaphoreGive(ui_mutex);
@@ -163,7 +224,7 @@ void app_main(void)
     esp_err_t oled_err = oled_init();
     if (oled_err != ESP_OK)
         ESP_LOGW(TAG, "OLED unavailable; continuing without display: %s", esp_err_to_name(oled_err));
-    // First UI sample initializes the MPU; subsequent samples handle recovery.
+    ESP_ERROR_CHECK(xTaskCreate(imu_task, "imu50", 4096, NULL, 6, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(ics43434_init());
     ESP_ERROR_CHECK(wifi_sta_start());
     ESP_ERROR_CHECK(xTaskCreate(control_task, "voice_control", 8192, NULL, 5, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
